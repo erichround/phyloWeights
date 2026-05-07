@@ -1,7 +1,7 @@
 Package: phyloWeights
 Type: Package
 Title: Genealogically-sensitive Proportions and Averages in Linguistics
-Version: 0.4
+Version: 0.5
 Author: Erich Round
 Maintainer: Erich Round <e.round@surrey.ac.uk>
 Description: Calculation of genealogically-sensitive proportions and averages 
@@ -18,8 +18,8 @@ Imports:
 Collate: 
     'data.R'
     'weights.R'
-RoxygenNote: 7.1.1
 Suggests: 
     testthat
 Depends: 
-    R (>= 2.10)
+    R (>= 4.0)
+Config/roxygen2/version: 8.0.0

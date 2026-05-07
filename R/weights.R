@@ -276,15 +276,57 @@ ACL = function(phy) {
 #' Calculates phylogenetic weights according the to BranchManager method of
 #' Stone & Sidow (2007).
 #'
-#' Adapted from original R code by Eric A. Stone, published as supplementary
+#' Refactored from original R code by Eric A. Stone, published as supplementary
 #' material to Stone & Sidow (2007).
 #'
-#' @param phy A phylo object
-#' @return A vector of weights
-#' @examples 
-#' 
+#' \strong{Mathematical structure.} The BM weight of tip \eqn{i} is the
+#' length-weighted average, over every branch \eqn{b} of the tree, of tip
+#' \eqn{i}'s Altschul-Carroll-Lipman (ACL) weight in the tree rerooted at the
+#' midpoint of branch \eqn{b}:
+#'
+#' \deqn{BM[i] \;=\; \frac{1}{L} \sum_{b} \mathrm{length}(b) \cdot ACL_b[i],}
+#'
+#' where \eqn{L = \sum_b \mathrm{length}(b)} is the total tree length and
+#' \eqn{ACL_b[i]} denotes the ACL weight of tip \eqn{i} (see \code{\link{ACL}})
+#' in the tree rerooted at the midpoint of branch \eqn{b}.
+#'
+#' \strong{Fast implementation since v0.5.} The Stone & Sidow original (kept
+#' here as \code{\link{BM_original}}) reroots the tree and inverts a fresh
+#' \eqn{n \times n} variance-covariance matrix \eqn{S} for every branch, costing
+#' O(n^4) overall on an \eqn{n}-tip tree. The same weights can be obtained at
+#' O(n^3) by exploiting two facts about how \eqn{S} depends on the rooting:
+#'
+#' \enumerate{
+#'   \item For any rooting \eqn{r}, the variance-covariance matrix has the
+#'     closed form
+#'     \deqn{S(r)_{ij} \;=\; \tfrac{1}{2}\bigl(v_r[i] + v_r[j] - D_{ij}\bigr),}
+#'     where \eqn{v_r[i]} is the path distance from \eqn{r} to tip \eqn{i} and
+#'     \eqn{D_{ij}} is the (rooting-invariant) path distance between tips 
+#'     \eqn{i} and \eqn{j}. Only the \eqn{n}-vector \eqn{v_r} changes when the 
+#'     rooting moves.
+#'   \item Moving the rooting from a reference \eqn{r_0} to a new \eqn{r} is
+#'     therefore a \emph{rank-2} perturbation of \eqn{S}:
+#'     \deqn{S(r) \;=\; S(r_0) \;+\; \tfrac{1}{2}\bigl(\Delta v\,\mathbf{1}^{T}
+#'                                          + \mathbf{1}\,\Delta v^{T}\bigr),
+#'           \quad \Delta v := v_r - v_{r_0}.}
+#'     \eqn{S(r)^{-1}\mathbf{1}} is obtained by the Woodbury identity, yielding
+#'    the ACL weights at rooting \eqn{r}, in O(n^2) per branch given
+#'     \eqn{S(r_0)^{-1}} and \eqn{z_0 := S(r_0)^{-1}\mathbf{1}}, both computed
+#'     once at O(n^3).
+#' }
+#'
+#' Concretely, this function chooses \eqn{r_0} to be the original root of
+#' \code{phy}, computes the all-pairs node distance matrix and \eqn{S(r_0)} just
+#' once and then performs one rank-2 Woodbury update per branch.
+#'
+#' @param phy A phylo object. Must have a positive path distance between every
+#'   pair of distinct tips and a positive distance from the root to every tip.
+#' @return A named numeric vector of weights, one per tip, in the order of
+#'   \code{phy$tip.label}, summing to 1.
+#' @examples
+#'
 #' library(ape)
-#' 
+#'
 #' # Three trees, representing three genealogical hypotheses, that relate
 #' # languages A,B,C,D:
 #' tree1 <- read.tree(text = "(((A:1,B:1,C:1):1,D:2):0.3);")
@@ -298,20 +340,205 @@ ACL = function(phy) {
 #' BM(tree2)
 #' BM(tree3)
 BM <- function(phy) {
-  
+
+  # Class check first, so users get a clear message before any heavy work.
+  if (class(phy) != "phylo") {
+    cp <- class(phy)
+    stop(str_c("`phy` must be of class phylo.\n",
+               "You supplied an object of class ", cp, "."))
+  }
+
+  # Resolve any polytomies into a binary tree by inserting zero-length
+  # internal branches. These contribute nothing to the BM sum (their L_b is 0,
+  # so they are skipped in the loop below), but multi2di gives us the
+  # canonical branch listing the rest of the algorithm assumes.
+  phy <- multi2di(phy)
+
+  # Behavioural parity with BM_original: clear interior node labels. (Old
+  # versions of ape carried these into downstream operations in surprising
+  # ways; harmless to clear them here.)
+  phy$node.label <- rep("", length(phy$node.label))
+
+  ntip  <- length(phy$tip.label)
+  nedge <- nrow(phy$edge)
+
+  # All-pairs path distances among nodes (tips numbered 1:ntip, internal
+  # nodes (ntip+1):n_total). This is the only n^2 object we need: every
+  # per-branch quantity below is read off two of its rows. Computed once.
+  N <- ape::dist.nodes(phy)
+  D_tips <- N[1:ntip, 1:ntip]
+
+  # The original (rooted) root of phy is the unique node that appears as a
+  # parent in phy$edge but never as a child.
+  root_node <- setdiff(phy$edge[, 1], phy$edge[, 2])
+  if (length(root_node) != 1) {
+    stop("`phy` must have exactly one root.")
+  }
+
+  # v0[i] = path distance from the original root to tip i.
+  v0 <- N[root_node, 1:ntip]
+
+  # Reject pathological trees up front. The reference S(r_0) is singular
+  # whenever two tips coincide (an off-diagonal zero in D_tips) or a tip
+  # sits at the root (a zero in v0). Trapping this here gives a clear error
+  # rather than an opaque chol() failure later.
+  coincident <- which(D_tips == 0 & upper.tri(D_tips), arr.ind = TRUE)
+  if (nrow(coincident) > 0) {
+    coincident_pair <- phy$tip.label[coincident[1, ]]
+    stop(str_c("`phy` has coincident tips: '",
+               coincident_pair[1], "' and '", coincident_pair[2], "'.\n",
+               "BM requires every pair of distinct tips to be separated ",
+               "by a distance greater than zero."))
+  }
+  if (any(v0 == 0)) {
+    tip_on_root <- phy$tip.label[which(v0 == 0)[1]]
+    stop(str_c("`phy` has a tip at zero distance from the root: '",
+               tip_on_root, "'.\n",
+               "BM requires each tip to be greater than zero distance ",
+               "below the root."))
+  }
+
+  # Reference variance-covariance matrix S(r_0) for r_0 = original root,
+  # built from the closed form S_ij = (v0[i] + v0[j] - D_tips[i,j]) / 2.
+  M0 <- (outer(v0, v0, "+") - D_tips) / 2
+
+  # M0 is symmetric positive definite (it is the Brownian-motion covariance of
+  # the rooted tree), so we can use Cholesky factorisation which is faster than
+  # `solve(M0)` We retain the explicit inverse because each loop iteration
+  # multiplies it against a fresh n-by-2 matrix, and a stored inverse keeps that
+  # step a single BLAS call.
+  M0_inv <- chol2inv(chol(M0))
+  ones <- rep(1, ntip)
+  z0 <- as.vector(M0_inv %*% ones)
+
+  # Length-weighted accumulator: at the end, W = sum_b L_b * w_b, divided
+  # by total_length, gives the BM weights.
+  W <- rep(0, ntip)
+  total_length <- 0
+
+  for (b in 1:nedge) {
+
+    L_b <- phy$edge.length[b]
+    # Zero-length branches contribute zero to the weighted sum and would also
+    # make S(midpoint(b)) coincide with S at one of the endpoints.
+    if (L_b == 0) next
+
+    u_node <- phy$edge[b, 1]  # rootward endpoint of branch b
+    v_node <- phy$edge[b, 2]  # tipward endpoint of branch b
+
+    # Distance from midpoint(b) to each tip. The pmin picks whichever
+    # endpoint of branch b lies on tip i's side of the tree.
+    v_b <- L_b / 2 + pmin(N[u_node, 1:ntip], N[v_node, 1:ntip])
+
+    # Per-branch ACL weights, via rank-2 Woodbury update on the reference S.
+    w_b <- .ACL_rerooted(delta_v = v_b - v0, M0_inv = M0_inv, z0 = z0)
+
+    W <- W + L_b * w_b
+    total_length <- total_length + L_b
+  }
+
+  W <- W / total_length
+  names(W) <- phy$tip.label
+  W
+}
+
+
+#' ACL weights for a rerooted tree, via rank-2 Woodbury update
+#'
+#' Internal helper used inside the per-branch loop of \code{\link{BM}}. Returns
+#' the ACL weights of the tree rerooted at a new point r, given precomputed
+#' quantities at a reference rooting r_0.
+#'
+#' Moving the rooting from r_0 to r is a rank-2 perturbation of the
+#' variance-covariance matrix:
+#' \deqn{S(r) - S(r_0) \;=\; \tfrac{1}{2}\bigl(\Delta v\,\mathbf{1}^{T}
+#'                                          + \mathbf{1}\,\Delta v^{T}\bigr).}
+#' Writing the perturbation as \eqn{Z\,J\,Z^T} with \eqn{Z = [\Delta v\;|\;
+#' \mathbf{1}]} and \eqn{J = \tfrac{1}{2}\bigl[\begin{smallmatrix}0 & 1\\1 &
+#' 0\end{smallmatrix}\bigr]}, Sherman-Morrison-Woodbury gives
+#' \deqn{S(r)^{-1}\mathbf{1} \;=\; z_0 \;-\; M_0^{-1}Z\,
+#'   \bigl(J^{-1} + Z^{T} M_0^{-1} Z\bigr)^{-1}\,Z^{T} z_0,}
+#' where \eqn{M_0 := S(r_0)} and \eqn{z_0 := M_0^{-1}\mathbf{1}}. The cost
+#' per call is dominated by the single \eqn{M_0^{-1}Z} multiplication, which
+#' is O(n^2); everything else is O(n) or O(1).
+#'
+#' @param delta_v Numeric vector of length ntip. Change in root-to-tip
+#'   distance vector, \eqn{v_r - v_{r_0}}.
+#' @param M0_inv Numeric ntip-by-ntip matrix. Inverse of \eqn{S(r_0)}.
+#' @param z0 Numeric vector of length ntip. Equal to \code{M0_inv \%*\% 1}.
+#' @return A numeric vector of ACL weights for the tree rerooted at r,
+#'   summing to 1.
+#' @noRd
+.ACL_rerooted <- function(delta_v, M0_inv, z0) {
+
+  ones <- rep(1, length(delta_v))
+
+  # Z stacks the two rank-1 components of the perturbation. With
+  # J = (1/2) * [[0,1],[1,0]], the product Z %*% J %*% t(Z) reproduces
+  # S(r) - S(r_0) exactly, so Woodbury applies directly.
+  Z <- cbind(delta_v, ones)
+  # J inverse: det(J) = -1/4, so J^{-1} = [[0,2],[2,0]].
+  Jinv <- matrix(c(0, 2, 2, 0), nrow = 2)
+
+  # The single O(n^2) operation per call. Everything below this line is
+  # O(n) or O(1) work on n-vectors and 2x2 matrices.
+  A <- M0_inv %*% Z
+
+  # Solve the 2x2 capacitance equation, then assemble S(r)^{-1} %*% 1.
+  K <- Jinv + crossprod(Z, A)
+  q <- z0 - as.vector(A %*% solve(K, crossprod(Z, z0)))
+
+  # Normalise: ACL weights are proportional to row sums of S^{-1}, i.e., q.
+  q / sum(q)
+}
+
+
+#' BranchManager weights (original implementation)
+#'
+#' Calculates phylogenetic weights according to the BranchManager method of
+#' Stone & Sidow (2007).
+#'
+#' Adapted from original R code by Eric A. Stone, published as supplementary
+#' material to Stone & Sidow (2007). This implementation is preserved 
+#' as a reference. It rebuilds the tree at each midpoint rooting via
+#' \code{\link{.edgeroot}} and inverts a fresh n-by-n variance-covariance
+#' matrix per branch, giving O(n^4) total cost; it becomes impractical above a
+#' few hundred tips. For routine use, prefer \code{\link{BM}}, which returns
+#' the same weights via a rank-2 Sherman-Morrison-Woodbury update at O(n^3).
+#'
+#' @param phy A phylo object
+#' @return A vector of weights
+#' @examples
+#'
+#' library(ape)
+#'
+#' # Three trees, representing three genealogical hypotheses, that relate
+#' # languages A,B,C,D:
+#' tree1 <- read.tree(text = "(((A:1,B:1,C:1):1,D:2):0.3);")
+#' plot(tree1)
+#' tree2 <- read.tree(text = "(((A:0.2,B:0.2,C:0.2):1.8,D:2):0.3);")
+#' plot(tree2)
+#' tree3 <- read.tree(text = "(((A:1.8,B:1.8,C:1.8):0.2,D:2):0.3);")
+#' plot(tree2)
+#' # The BM weights of each language in each tree:
+#' BM_original(tree1)
+#' BM_original(tree2)
+#' BM_original(tree3)
+BM_original <- function(phy) {
+
   # Check phy
   if (class(phy) != "phylo") {
     cp <- class(phy)
     stop(str_c("`phy` must be of class phylo.\n",
                "You supplied an object of class ", cp, "."))
   }
-  
+
   # Dichotomise the tree
   phy <- multi2di(phy)
-  
+
   # Remove interior node labels
   phy$node.label <- rep("", length(phy$node.label))
-  
+
   ###
 
   numedges <- dim(phy$edge)[1]
@@ -320,7 +547,7 @@ BM <- function(phy) {
   totallength <- 0
   for (i in 1:numedges) {
     curedgelen <- phy$edge.length[i]
-    # Here, the function .edgeroot() has been re-implemented to repair a 
+    # Here, the function .edgeroot() has been re-implemented to repair a
     # dependency on an old version of the ape package.
     W <- W + curedgelen*ACL(.edgeroot(i, phy))
     totallength <- totallength + curedgelen
@@ -336,7 +563,7 @@ BM <- function(phy) {
 #' The function edgeroot takes a rooted tree (input phy) and reroots that tree
 #' at the midpoint of the specified edge
 #'
-#' @param x An integer, specifying an egde.
+#' @param x An integer, specifying an edge.
 #' @param phy A phylo object, the tree to manipulate.
 #' @return A phylo object, the manipulated tree.
 #' @noRd
